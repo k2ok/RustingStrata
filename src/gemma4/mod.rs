@@ -287,12 +287,13 @@ pub fn chat(
     images: Option<(&[(usize, usize)], &[Vec<Vec<f32>>])>,
 ) -> anyhow::Result<()> {
     use std::io::{BufRead, Write};
+    use crate::chat::{Msg, Template};
     gpu_defaults();
     let tok = crate::tokenizer::Tokenizer::from_gguf(g)?;
     let mut m = forward::Gemma4Model::new(g)?;
     let stop = stop_ids(&tok);
     let ctx = crate::ctx_limit(m.cfg.n_ctx_train);
-    let mut msgs: Vec<(String, String)> = system.into_iter().map(|s| ("system".to_string(), s)).collect();
+    let mut msgs: Vec<Msg> = system.into_iter().map(|s| Msg::new("system", &s)).collect();
     let mut first_user = true;
     loop {
         print!("{}", crate::term::prompt());
@@ -307,9 +308,9 @@ pub fn chat(
                 text = format!("{}{}", "<image>".repeat(grids.len()), text);
             }
         }
-        msgs.push(("user".into(), text));
-        let view: Vec<(&str, &str)> = msgs.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-        let seq = prompt_seq(&tok, &chat_prompt(&view, think), images)?;
+        msgs.push(Msg::new("user", &text));
+        let prompt = Template::Gemma4.render(&msgs, &[], think, false, true);
+        let seq = prompt_seq(&tok, &prompt, images)?;
         let ids: Vec<u32> = seq.iter().map(|(id, _)| *id).collect();
         if ids.len() >= ctx {
             crate::say!("context full ({} tokens)", ids.len());
@@ -325,7 +326,7 @@ pub fn chat(
             true
         });
         println!();
-        msgs.push(("assistant".into(), tok.decode(&out)?));
+        msgs.push(Msg::new("assistant", &strip_thinking(&tok.decode(&out)?)));
     }
     Ok(())
 }
@@ -335,11 +336,15 @@ pub fn chat(
 /// to the trained context; KV reused when the prompt extends it. Images in messages are encoded with
 /// `mmproj` when given.
 pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a str, mmproj: Option<&std::path::Path>) -> anyhow::Result<crate::serve::Own<'a>> {
+    use crate::chat::Template;
     use serde_json::json;
     use std::io::Write;
     gpu_defaults();
     let mut m = forward::Gemma4Model::new(g)?;
-    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
+    crate::serve::warm_up(tok, |ids| {
+        m.prefill(ids);
+        m.reset();
+    })?;
     let projector = mmproj.map(crate::vision::VisionProjector::open).transpose()?;
     let stop = stop_ids(tok);
     let ctx = crate::ctx_limit(m.cfg.n_ctx_train);
@@ -350,8 +355,9 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
     let mut visual = Some(vec![]);
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
-        if let Some(l) = &mut lim { l.eos.extend(&stop); }
-        anyhow::ensure!(q.tools.is_empty() && !q.messages.iter().any(|m| m.role == "tool"), "tools are not supported for gemma4");
+        if let Some(l) = &mut lim {
+            l.eos.extend(&stop);
+        }
         let mut grids = vec![];
         let mut embs = vec![];
         let mut atts = vec![];
@@ -364,7 +370,10 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
                     let set = crate::vision::video::encode_frames(p, &crate::vision::VideoSource::Bytes(bytes.into()), video_fps, video_tokens)?;
                     crate::say!("video: {} frames at {:.2} fps encoded in {:.1} s", set.frames.len(), set.fps, t.elapsed().as_secs_f64());
                     atts.push(Attachment::video(set.marks));
-                    for (grid, feats) in set.frames { grids.push(grid); embs.push(feats); }
+                    for (grid, feats) in set.frames {
+                        grids.push(grid);
+                        embs.push(feats);
+                    }
                     continue;
                 }
                 let img = crate::vision::load_image(src)?;
@@ -374,22 +383,34 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
                 atts.push(Attachment::image());
             }
         }
-        let view: Vec<(&str, &str)> = q.messages.iter().map(|m| (m.role.as_str(), m.content.as_str())).collect();
         let images = if grids.is_empty() { None } else { Some((&grids[..], &embs[..])) };
-        let seq = prompt_seq_with(&tok, &chat_prompt(&view, q.think.unwrap_or(false)), &atts, images)?;
+        let prompt = Template::Gemma4.render(&q.messages, &q.tools, q.think.unwrap_or(false), false, true);
+        let seq = prompt_seq_with(&tok, &prompt, &atts, images)?;
         let ids: Vec<u32> = seq.iter().map(|(id, _)| *id).collect();
         anyhow::ensure!(ids.len() < ctx, "{}", crate::serve::too_long(ids.len(), ctx - 1));
         let t = std::time::Instant::now();
-        let keep = if reusable_prefix(&m.toks, visual.as_ref(), &ids, &seq) { m.toks.len() } else { m.reset(); 0 };
+        let keep = if reusable_prefix(&m.toks, visual.as_ref(), &ids, &seq) {
+            m.toks.len()
+        } else {
+            m.reset();
+            0
+        };
         // A failed feed leaves part of the prompt in the cache, so the next request starts over.
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = match crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); feed(&mut m, &seq[keep..]) }) {
+        if q.stream && !q.head_sent {
+            let _ = write!(c, "{}", crate::serve::sse_head(c));
+        }
+        let logits = match crate::serve::alive_prompt(c, q, name, ids.len(), || {
+            crate::term::reused(keep);
+            feed(&mut m, &seq[keep..])
+        }) {
             Ok(l) => l,
             Err(e) => {
                 m.reset();
                 visual = None;
                 // The head of a stream is out, so the error is its last line (a response with a status cannot follow).
-                if !q.stream { return Err(e); }
+                if !q.stream {
+                    return Err(e);
+                }
                 crate::say!("request: {e:#}");
                 let _ = write!(c, "data: {}\n\n", json!({"error": {"message": format!("{e:#}"), "type": "server_error"}}));
                 return Ok(crate::serve::Done { prompt: ids.len(), cached: keep, completion: 0, prefill_s: t.elapsed().as_secs_f64(), finish: "error", drafts: None });
@@ -400,23 +421,62 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
         let stream = q.stream;
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
-        let mut hold = crate::chat::Hold::new(false, q.stop.clone());
+        let tools = q.tool_calls && !q.tools.is_empty();
+        let mut hold = crate::chat::Hold::new(tools, q.stop.clone()).tagged(Template::Gemma4.call_tag());
         // `decode_greedy` finishes with "stop" when the callback ends the reply.
         let (out, done) = decode_greedy(&tok, &mut m, &stop, &mut lim, logits, n, &mut |t| {
             let t = hold.push(t);
             (!stream || t.is_empty() || write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok()) && !hold.stopped
         });
+        let s = tok.decode(&out).unwrap_or_default();
+        if s.len() > hold.text.len() && s.is_char_boundary(hold.text.len()) {
+            hold.push(&s[hold.text.len()..]);
+        }
+        let calls = if tools { Template::Gemma4.parse_calls(&hold.text, &q.tools) } else { None };
+        let done = if calls.is_some() {
+            "tool_calls"
+        } else if hold.stopped {
+            "stop"
+        } else {
+            done
+        };
+        let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
+            let c: Vec<_> = calls
+                .iter()
+                .enumerate()
+                .map(|(k, (f, a))| {
+                    let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
+                    if stream {
+                        c["index"] = k.into();
+                    }
+                    c
+                })
+                .collect();
+            if stream { json!({"tool_calls": c}) } else { json!({"role": "assistant", "content": if content.is_empty() { None } else { Some(content) }, "tool_calls": c}) }
+        };
         let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: None };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
         if stream {
-            if !hold.rest().is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": hold.rest()}), None)); }
+            match &calls {
+                Some(x) => {
+                    let _ = write!(c, "data: {}\n\n", chunk(calls_json(x, true), None));
+                }
+                None if !hold.rest().is_empty() => {
+                    let _ = write!(c, "data: {}\n\n", chunk(json!({"content": strip_thinking(hold.rest())}), None));
+                }
+                None => {}
+            }
             let mut last = chunk(json!({}), Some(done));
             last["usage"] = usage;
             last["timings"] = timings;
             let _ = write!(c, "data: {last}\n\ndata: [DONE]\n\n");
         } else {
-            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": {"role": "assistant", "content": hold.text}, "finish_reason": done}],
+            let message = match &calls {
+                Some(x) => calls_json(x, false),
+                None => json!({"role": "assistant", "content": strip_thinking(&hold.text)}),
+            };
+            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}],
                 "usage": usage, "timings": timings});
             crate::serve::send(c, "200 OK", "application/json", &b.to_string());
         }

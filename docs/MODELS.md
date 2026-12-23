@@ -15,7 +15,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | SenseNova-Loop | `sensenova_loop` | same | sampling | |
 | Recursive Flint | `flint` | same | sampling | |
 | [Kaze-T1-10M-A7M](#kaze-t1-10m-a7m) | `kazet` | CPU only | sampling | Chat and Base, text only |
-| [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | attention runs on the CPU |
+| [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | tool calls, attention runs on the CPU |
 | [DeepSeek-V4.1-Flash](#deepseek-v41-flash-iq2_xxs-249-gb) | `deepseek41` | CUDA, Vulkan | greedy only | pass the first shard |
 | [GLM-5.3-Flash](#glm-53-flash-ud-q2_k_xl-119-gb) | `glm5-next` | CUDA | greedy only | pass the first shard |
 | [Hy4-flash](#hy4-flash-iq2_siq2_xxs-85-gb) | `hy_v4_flash` | CUDA or Vulkan | greedy only | pass the first shard |
@@ -179,6 +179,7 @@ rustingstrata chat --model <file>.gguf
 - `--kv`, `--chunk`, `--parallel` and `--cache-ram` have no effect.
 - Decoding is greedy.
 - Image input needs `--mmproj`. See [VISION.md](VISION.md).
+- Tool calls: the Gemma 4 template renders `tools`, earlier calls and `tool` messages; a reply's `<|tool_call>call:name{...}<tool_call|>` goes out as OpenAI `tool_calls` (finish reason `tool_calls`).
 
 Speed on the reference machine (RTX 3060 12 GB), a 595-token prompt and 64 reply tokens, warm page cache: prefill
 109-114 tok/s, decode 34 ms/token (29 tok/s). llama.cpp was not run here. A user report has it well ahead on an RTX

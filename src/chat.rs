@@ -19,6 +19,7 @@ impl Json {
         match self { Json::Obj(o) => o.iter().find(|(x, _)| x == k).map_or(&NULL, |x| &x.1), _ => &NULL }
     }
     pub fn as_str(&self) -> Option<&str> { if let Json::Str(s) = self { Some(s) } else { None } }
+    pub fn as_bool(&self) -> Option<bool> { if let Json::Bool(b) = self { Some(*b) } else { None } }
     /// Jinja's `tojson` as llama.cpp prints it: `", "` and `": "` separators, non-ASCII kept, floats as C `%g`.
     pub fn dump(&self) -> String {
         let mut s = String::new();
@@ -271,6 +272,9 @@ pub enum Template {
     // ponytail: tool results print in message order; the template re-sorts them by tool_call_id (Msg keeps no ids).
     // Clients send results in call order, so add ids to Msg only if one does not.
     Qwen4 { effort: Option<&'static str> },
+    /// Gemma 4: `<|turn>role` turns, `<|channel>thought` thinking, `<|tool>..<tool|>` definitions and
+    /// `<|tool_call>call:name{args}<tool_call|>` calls with `<|"|>` string delimiters.
+    Gemma4,
 }
 
 const XML_RULES: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
@@ -278,6 +282,8 @@ const JSON_HEAD: &str = "# Tools\n\nYou may call one or more functions to assist
 const JSON_TAIL: &str = "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n";
 const TAG: &str = "<tool_call>";
 const MINICPM5_CALL: &str = "<function name=\"";
+const GEMMA4_CALL: &str = "<|tool_call>";
+const GEMMA4_STRING: &str = "<|\"|>";
 
 const DS_TOOLS_HEAD: &str = "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n";
 const DS_TOOLS_TAIL: &str = "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
@@ -709,6 +715,429 @@ fn minicpm5_calls(text: &str, tools: &[Json], finished_only: bool) -> Option<(St
     // The prefix may already have been sent in a stream. Preserve all text outside the tool markup.
     (!calls.is_empty()).then_some((content, calls))
 }
+/// Strip Gemma 4 thinking channels (`<|channel>...<channel|>`) from assistant content.
+pub(crate) fn strip_thinking_gemma4(text: &str) -> String {
+    let mut out = String::new();
+    for part in text.split("<channel|>") {
+        if let Some((before, _)) = part.split_once("<|channel>") {
+            out.push_str(before);
+        } else {
+            out.push_str(part);
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Format a JSON value in Gemma 4 native syntax. `escape_keys` wraps object keys in `<|"|>` when true
+/// (tool definitions), or leaves them bare when false (call arguments and tool responses).
+fn gemma4_format_value(v: &Json, escape_keys: bool) -> String {
+    match v {
+        Json::Null => "null".into(),
+        Json::Bool(b) => (if *b { "true" } else { "false" }).into(),
+        Json::Num(n) => num(n),
+        Json::Str(s) => format!("{GEMMA4_STRING}{s}{GEMMA4_STRING}"),
+        Json::Arr(a) => format!("[{}]", a.iter().map(|x| gemma4_format_value(x, escape_keys)).collect::<Vec<_>>().join(",")),
+        Json::Obj(o) => {
+            let mut parts = Vec::new();
+            for (k, val) in o {
+                let key = if escape_keys { format!("{GEMMA4_STRING}{k}{GEMMA4_STRING}") } else { k.clone() };
+                parts.push(format!("{key}:{}", gemma4_format_value(val, escape_keys)));
+            }
+            format!("{{{}}}", parts.join(","))
+        }
+    }
+}
+
+/// Format the `parameters` object of a tool definition in Gemma 4 style.
+fn gemma4_format_parameters(params: &Json) -> String {
+    let props = params.get("properties");
+    let required = params.get("required");
+    let ty = params.get("type").as_str().unwrap_or("object");
+    let mut parts = Vec::new();
+    if !matches!(props, Json::Null) && !matches!(props, Json::Obj(v) if v.is_empty()) {
+        parts.push(format!("properties:{}", gemma4_format_properties(props)));
+    }
+    if let Json::Arr(req) = required {
+        let items: Vec<String> = req.iter().filter_map(|v| v.as_str()).map(|v| format!("{GEMMA4_STRING}{v}{GEMMA4_STRING}")).collect();
+        if !items.is_empty() {
+            parts.push(format!("required:[{}]", items.join(",")));
+        }
+    }
+    parts.push(format!("type:{GEMMA4_STRING}{}{GEMMA4_STRING}", ty.to_uppercase()));
+    format!("{{{}}}", parts.join(","))
+}
+
+fn gemma4_format_properties(props: &Json) -> String {
+    let Json::Obj(o) = props else {
+        return "{}".into();
+    };
+    let mut parts = Vec::new();
+    for (k, v) in o {
+        parts.push(format!("{k}:{}", gemma4_format_property(v)));
+    }
+    format!("{{{}}}", parts.join(","))
+}
+
+fn gemma4_format_property(prop: &Json) -> String {
+    let desc = prop.get("description").as_str().unwrap_or("");
+    let ty = prop.get("type").as_str().unwrap_or("");
+    let mut parts = Vec::new();
+    if !desc.is_empty() {
+        parts.push(format!("description:{GEMMA4_STRING}{desc}{GEMMA4_STRING}"));
+    }
+    if let Json::Arr(enm) = prop.get("enum") {
+        if ty.eq_ignore_ascii_case("string") {
+            parts.push(format!("enum:[{}]", enm.iter().map(|v| gemma4_format_value(v, true)).collect::<Vec<_>>().join(",")));
+        }
+    }
+    if ty.eq_ignore_ascii_case("array") && !matches!(prop.get("items"), Json::Null) {
+        parts.push(format!("items:{}", gemma4_format_property(&prop.get("items"))));
+    }
+    if ty.eq_ignore_ascii_case("object") {
+        let nested = prop.get("properties");
+        if !matches!(nested, Json::Null) && !matches!(nested, Json::Obj(v) if v.is_empty()) {
+            parts.push(format!("properties:{}", gemma4_format_properties(nested)));
+        }
+        if let Json::Arr(req) = prop.get("required") {
+            let items: Vec<String> = req.iter().filter_map(|v| v.as_str()).map(|v| format!("{GEMMA4_STRING}{v}{GEMMA4_STRING}")).collect();
+            if !items.is_empty() {
+                parts.push(format!("required:[{}]", items.join(",")));
+            }
+        }
+    }
+    if prop.get("nullable").as_bool() == Some(true) {
+        parts.push("nullable:true".into());
+    }
+    parts.push(format!("type:{GEMMA4_STRING}{}{GEMMA4_STRING}", ty.to_uppercase()));
+    format!("{{{}}}", parts.join(","))
+}
+
+/// Format one tool definition for Gemma 4's system block: `<|tool>declaration:name{...}<tool|>`.
+fn gemma4_format_tool_def(t: &Json) -> String {
+    let f = t.get("function");
+    let name = f.get("name").as_str().unwrap_or("");
+    let desc = f.get("description").as_str().unwrap_or("");
+    let params = f.get("parameters");
+    let mut parts = Vec::new();
+    if !desc.is_empty() {
+        parts.push(format!("description:{GEMMA4_STRING}{desc}{GEMMA4_STRING}"));
+    }
+    if !matches!(params, Json::Null) {
+        parts.push(format!("parameters:{}", gemma4_format_parameters(params)));
+    }
+    format!("<|tool>declaration:{name}{{{}}}<tool|>", parts.join(","))
+}
+
+/// Format a tool response block: `<|tool_response>response:name{...}<tool_response|>`.
+fn gemma4_format_tool_response(name: &str, value: &Json) -> String {
+    let body = match value {
+        Json::Obj(o) => format!("response:{name}{{{}}}", o.iter().map(|(k, v)| format!("{k}:{}", gemma4_format_value(v, false))).collect::<Vec<_>>().join(",")),
+        _ => format!("response:{name}{{value:{}}}", gemma4_format_value(value, false)),
+    };
+    format!("<|tool_response>{body}<tool_response|>")
+}
+
+/// Gemma 4 chat template: `<|turn>role` turns, `<|channel>thought` thinking, tool defs and calls.
+fn render_gemma4(msgs: &[Msg], tools: &[Json], think: bool, generate: bool) -> String {
+    let mut s = String::new();
+    let first_system = msgs.first().filter(|m| m.role == "system" || m.role == "developer");
+    let loop_msgs = if first_system.is_some() { &msgs[1..] } else { msgs };
+
+    if think || !tools.is_empty() || first_system.is_some() {
+        s += "<|turn>system\n";
+        if think {
+            s += "<|think|>\n";
+        }
+        if let Some(m) = first_system {
+            s += m.content.trim();
+        }
+        for t in tools {
+            s += &gemma4_format_tool_def(t);
+        }
+        s += "<turn|>\n";
+    }
+
+    let last_user_idx = loop_msgs.iter().rposition(|m| m.role == "user");
+    for (i, m) in loop_msgs.iter().enumerate() {
+        if m.role == "tool" {
+            continue;
+        }
+        let role = if m.role == "assistant" { "model" } else { m.role.as_str() };
+        s += &format!("<|turn>{role}\n");
+
+        let render_thought = m.role == "assistant" && !m.calls.is_empty() && last_user_idx.map_or(true, |lu| i > lu);
+        if render_thought {
+            if let Some(r) = m.reasoning.as_deref().filter(|r| !r.is_empty()) {
+                s += &format!("<|channel>thought\n{}\n<channel|>", r.trim());
+            }
+        }
+
+        for call in &m.calls {
+            let args_body = match &call.args {
+                Json::Obj(o) => o.iter().map(|(k, v)| format!("{k}:{}", gemma4_format_value(v, false))).collect::<Vec<_>>().join(","),
+                _ => gemma4_format_value(&call.args, false),
+            };
+            s += &format!("<|tool_call>call:{name}{{{args_body}}}<tool_call|>", name = call.name);
+        }
+
+        let content = if m.role == "assistant" { strip_thinking_gemma4(&m.content) } else { m.content.trim().to_string() };
+        s += &content;
+
+        let mut tool_idx = 0;
+        for k in (i + 1)..loop_msgs.len() {
+            if loop_msgs[k].role != "tool" {
+                break;
+            }
+            let name = m.calls.get(tool_idx).map(|c| c.name.as_str()).unwrap_or("unknown");
+            let body: Json = serde_json::from_str(&loop_msgs[k].content).unwrap_or_else(|_| Json::Str(loop_msgs[k].content.clone()));
+            s += &gemma4_format_tool_response(name, &body);
+            tool_idx += 1;
+        }
+
+        s += "<turn|>\n";
+    }
+
+    if generate {
+        let prev_tool = loop_msgs.last().map_or(false, |m| m.role == "tool");
+        if !prev_tool {
+            s += "<|turn>model\n";
+            if !think {
+                s += "<|channel>thought\n<channel|>";
+            }
+        }
+    }
+    s
+}
+
+/// Parse a Gemma 4 string literal. Returns the decoded string and the remaining text.
+fn gemma4_parse_string(text: &str) -> Option<(String, &str)> {
+    if let Some(rest) = text.strip_prefix(GEMMA4_STRING) {
+        let end = rest.find(GEMMA4_STRING)?;
+        return Some((rest[..end].to_string(), &rest[end + GEMMA4_STRING.len()..]));
+    }
+    if let Some(rest) = text.strip_prefix('"') {
+        let mut s = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                break;
+            }
+            if c == '\\' {
+                s.push(chars.next()?);
+            } else {
+                s.push(c);
+            }
+        }
+        return Some((s, chars.as_str()));
+    }
+    if let Some(rest) = text.strip_prefix('\'') {
+        let mut s = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                break;
+            }
+            if c == '\\' {
+                s.push(chars.next()?);
+            } else {
+                s.push(c);
+            }
+        }
+        return Some((s, chars.as_str()));
+    }
+    None
+}
+
+/// Parse a Gemma 4 number, returning it as `Json::Num`.
+fn gemma4_parse_number(text: &str) -> Option<(Json, &str)> {
+    let mut end = 0;
+    let bytes = text.as_bytes();
+    if bytes.first() == Some(&b'-') {
+        end += 1;
+    }
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if bytes.get(end) == Some(&b'.') {
+        end += 1;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+    }
+    if bytes.get(end) == Some(&b'e') || bytes.get(end) == Some(&b'E') {
+        end += 1;
+        if bytes.get(end) == Some(&b'+') || bytes.get(end) == Some(&b'-') {
+            end += 1;
+        }
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+    }
+    if end == 0 || (end == 1 && bytes[0] == b'-') {
+        return None;
+    }
+    let n: serde_json::Number = text[..end].parse().ok()?;
+    Some((Json::Num(n), &text[end..]))
+}
+
+/// Parse a Gemma 4 value (string, number, bool, null, array, dict).
+fn gemma4_parse_value(text: &str) -> Option<(Json, &str)> {
+    let text = text.trim_start();
+    if text.starts_with(GEMMA4_STRING) || text.starts_with('"') || text.starts_with('\'') {
+        let (s, rest) = gemma4_parse_string(text)?;
+        return Some((Json::Str(s), rest));
+    }
+    if text.starts_with('{') {
+        return gemma4_parse_dict(text);
+    }
+    if text.starts_with('[') {
+        return gemma4_parse_array(text);
+    }
+    if text.starts_with("true") {
+        return Some((Json::Bool(true), &text[4..]));
+    }
+    if text.starts_with("false") {
+        return Some((Json::Bool(false), &text[5..]));
+    }
+    if text.starts_with("null") {
+        return Some((Json::Null, &text[4..]));
+    }
+    gemma4_parse_number(text)
+}
+
+/// Parse a Gemma 4 array: `[value, value, ...]`.
+fn gemma4_parse_array(text: &str) -> Option<(Json, &str)> {
+    let mut rest = text.strip_prefix('[')?.trim_start();
+    let mut items = Vec::new();
+    if rest.starts_with(']') {
+        return Some((Json::Arr(items), &rest[1..]));
+    }
+    loop {
+        let (v, r) = gemma4_parse_value(rest)?;
+        items.push(v);
+        rest = r.trim_start();
+        if rest.starts_with(']') {
+            return Some((Json::Arr(items), &rest[1..]));
+        }
+        rest = rest.strip_prefix(',')?.trim_start();
+    }
+}
+
+/// Parse a Gemma 4 dict key (bare, double-quoted, single-quoted, or special-delimited).
+fn gemma4_parse_key(text: &str) -> Option<(String, &str)> {
+    let text = text.trim_start();
+    if text.starts_with(GEMMA4_STRING) || text.starts_with('"') || text.starts_with('\'') {
+        let (s, rest) = gemma4_parse_string(text)?;
+        return Some((s, rest.trim_start().strip_prefix(':')?));
+    }
+    let end = text.find(|c: char| c == ':' || c == '}' || c == ' ' || c == '\t' || c == '\n' || c == '\r')?;
+    if end == 0 {
+        return None;
+    }
+    Some((text[..end].to_string(), &text[end..].trim_start().strip_prefix(':')?))
+}
+
+/// Parse a Gemma 4 dict: `{key:value, ...}`.
+fn gemma4_parse_dict(text: &str) -> Option<(Json, &str)> {
+    let mut rest = text.strip_prefix('{')?.trim_start();
+    let mut items = Vec::new();
+    if rest.starts_with('}') {
+        return Some((Json::Obj(items), &rest[1..]));
+    }
+    loop {
+        let (k, r) = gemma4_parse_key(rest)?;
+        let (v, r) = gemma4_parse_value(r)?;
+        items.push((k, v));
+        rest = r.trim_start();
+        if rest.starts_with('}') {
+            return Some((Json::Obj(items), &rest[1..]));
+        }
+        rest = rest.strip_prefix(',')?.trim_start();
+    }
+}
+
+/// Find the top-level closing brace of a Gemma 4 dict, respecting string delimiters.
+fn gemma4_split_braces(text: &str) -> Option<(&str, &str)> {
+    let mut depth = 1usize;
+    let mut in_special = false;
+    let mut in_dquote = false;
+    let mut in_squote = false;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if in_special {
+            if text[i..].starts_with(GEMMA4_STRING) {
+                i += GEMMA4_STRING.len();
+                in_special = false;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dquote {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_dquote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_squote {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                in_squote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if text[i..].starts_with(GEMMA4_STRING) {
+            i += GEMMA4_STRING.len();
+            in_special = true;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => in_dquote = true,
+            b'\'' => in_squote = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&text[..i], &text[i + 1..]));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse tool calls out of a Gemma 4 reply: `<|tool_call>call:name{args}<tool_call|>`.
+fn gemma4_calls(text: &str, _tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
+    let start = text.find(GEMMA4_CALL)?;
+    let mut calls = Vec::new();
+    let mut rest = &text[start..];
+    while let Some(r) = rest.strip_prefix(GEMMA4_CALL) {
+        let r = r.strip_prefix("call:")?;
+        let (name, r) = r.split_once('{')?;
+        if !valid_tool_name(name) {
+            return None;
+        }
+        let (args_text, after_args) = gemma4_split_braces(r)?;
+        let args = gemma4_parse_value(&format!("{{{args_text}}}"))?.0;
+        let r = after_args.trim_start().strip_prefix("<tool_call|>")?;
+        let Json::Obj(_) = args else { return None };
+        calls.push((name.to_string(), args.tool_args()));
+        rest = r;
+    }
+    Some((strip_thinking_gemma4(&text[..start]), calls))
+}
 
 impl Template {
     /// The family of a GGUF's `tokenizer.chat_template`. Files without one get Qwen3.6's format.
@@ -721,6 +1150,7 @@ impl Template {
             Some(s) if s.contains("<tool_sep>") && s.contains("Tool usage guidelines:") && s.contains("<function name=") => Template::MiniCpm5,
             Some(s) if s.contains("｜DSML｜") => Template::Ds,
             Some(s) if s.contains("<|observation|>") && s.contains("<|begin_of_text|>") => Template::Flint,
+            Some(s) if s.contains("<|tool_call>call:") => Template::Gemma4,
             Some(s) if !s.contains("<function=") && s.contains(TAG) => Template::Json { reasoning: s.contains("reasoning_content"), hybrid: s.contains("enable_thinking") },
             _ => Template::Xml,
         }
@@ -744,6 +1174,7 @@ impl Template {
             Template::Flint => s += &render_flint(msgs, tools, generate),
             Template::Ds => s += &render_ds(msgs, tools, think, preserve, generate),
             Template::Qwen4 { effort } => s += &render_qwen4(msgs, tools, effort, think, preserve, generate),
+            Template::Gemma4 => s += &render_gemma4(msgs, tools, think, generate),
             Template::Xml => {
                 // Every leading system message goes into the one system block (SillyTavern sends a card as many).
                 let n_sys = msgs.iter().take_while(|m| m.role == "system").count();
@@ -856,7 +1287,12 @@ impl Template {
     pub fn render_open(&self, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool) -> Option<String> {
         msgs.last().filter(|m| m.role == "assistant" && m.calls.is_empty())?;
         let s = self.render(msgs, tools, think, preserve, false);
-        let end = match self { Template::Ds => "<｜end▁of▁sentence｜>", Template::Flint => "", _ => "<|im_end|>\n" };
+        let end = match self {
+            Template::Ds => "<｜end▁of▁sentence｜>",
+            Template::Flint => "",
+            Template::Gemma4 => "<turn|>\n",
+            _ => "<|im_end>\n",
+        };
         Some(s.strip_suffix(end).unwrap_or(&s).to_string())
     }
 
@@ -892,7 +1328,7 @@ impl Template {
     }
 
     /// The text that starts a tool call in a reply.
-    pub fn call_tag(&self) -> &'static str { match self { Template::Ds => DS_CALLS, Template::MiniCpm5 => MINICPM5_CALL, _ => TAG } }
+    pub fn call_tag(&self) -> &'static str { match self { Template::Ds => DS_CALLS, Template::MiniCpm5 => MINICPM5_CALL, Template::Gemma4 => GEMMA4_CALL, _ => TAG } }
 
     /// Tool calls in a reply: the visible text and the name and arguments (JSON text) of each call.
     /// None when the reply has no call or a call is malformed; the reply then goes out as plain text.
@@ -903,6 +1339,7 @@ impl Template {
         if let Template::Ds = self { return ds_calls(text); }
         if let Template::Flint = self { return flint_calls(text); }
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, false); }
+        if let Template::Gemma4 = self { return gemma4_calls(text, tools); }
         let start = text.find(TAG)?;
         let mut rest = &text[start..];
         let mut calls = Vec::new();
@@ -921,6 +1358,10 @@ impl Template {
         if let Template::MiniCpm5 = self { return minicpm5_calls(text, tools, true); }
         if matches!(self, Template::Ds | Template::Flint) { return None; }
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true); }
+        if let Template::Gemma4 = self {
+            let end = text.rfind("<tool_call|>")? + "<tool_call|>".len();
+            return self.parse_calls(&text[..end], tools);
+        }
         let end = text.rfind("</tool_call>")? + "</tool_call>".len();
         self.parse_calls(&text[..end], tools)
     }
@@ -932,7 +1373,7 @@ impl Template {
     pub fn partial_calls(&self, text: &str, tools: &[Json]) -> Vec<(String, String)> {
         if let Template::MiniCpm5 = self { return self.finished_calls(text, tools).map_or_else(Vec::new, |(_, calls)| calls); }
         let mut out = Vec::new();
-        if matches!(self, Template::Ds | Template::Flint) { return out; }
+        if matches!(self, Template::Ds | Template::Flint | Template::Gemma4) { return out; }
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true).map_or(out, |(_, c)| c); }
         let Some(start) = text.find(TAG) else { return out };
         let mut rest = &text[start..];
@@ -1854,5 +2295,89 @@ mod qwen4_tests {
         assert!(on.trim_end().ends_with("<think>") && !off.trim_end().ends_with("<think>"));
         assert_eq!(run(true, &["hm ok", "</think>", "Hi!"]), ("hm ok".into(), "Hi!".into()));
         assert_eq!(run(false, &["Hi!", " there"]), ("".into(), "Hi! there".into()));
+    }
+}
+mod gemma4_tests {
+    use super::*;
+
+    #[allow(dead_code)]
+    fn get_time_tool() -> Json {
+        serde_json::from_str(r#"{"type":"function","function":{"name":"get_time","description":"Get current time","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}"#).unwrap()
+    }
+
+    #[test]
+    fn gemma4_plain_chat() {
+        let t = Template::Gemma4;
+        assert_eq!(t.render(&[Msg::new("user", "Hi")], &[], false, false, true), "<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
+        assert_eq!(t.render(&[Msg::new("system", "Be brief."), Msg::new("user", "Hi")], &[], false, false, true), "<|turn>system\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
+        assert_eq!(t.render(&[Msg::new("user", "Hi")], &[], true, false, true), "<|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n");
+    }
+
+    #[test]
+    fn gemma4_tool_def() {
+        let t = Template::Gemma4;
+        let tools = vec![get_time_tool()];
+        let prompt = t.render(&[Msg::new("user", "What time is it in London?")], &tools, false, false, true);
+        assert!(prompt.contains("<|tool>declaration:get_time{"));
+        assert!(prompt.contains("description:<|\"|>Get current time<|\"|>"));
+        assert!(prompt.contains("parameters:{properties:{city:{type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}"));
+        assert!(prompt.contains("<tool|>"));
+    }
+
+    #[test]
+    fn gemma4_parse_simple_call() {
+        let text = "<|tool_call>call:get_time{city:<|\"|>London<|\"|>}<tool_call|>";
+        let (_, calls) = Template::Gemma4.parse_calls(text, &[get_time_tool()]).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "get_time");
+        let args: Json = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(args.get("city").as_str(), Some("London"));
+    }
+
+    #[test]
+    fn gemma4_parse_mixed_types() {
+        let tools: Vec<Json> = serde_json::from_str(r#"[{"type":"function","function":{"name":"shape","parameters":{"type":"object","properties":{"count":{"type":"integer"},"mode":{"type":"string"},"flag":{"type":"boolean"}},"required":["count","mode","flag"]}}}]"#).unwrap();
+        let text = "<|tool_call>call:shape{count:3,mode:<|\"|>fast<|\"|>,flag:true}<tool_call|>";
+        let (_, calls) = Template::Gemma4.parse_calls(text, &tools).unwrap();
+        let args: Json = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(args.get("count").dump(), "3");
+        assert_eq!(args.get("mode").as_str(), Some("fast"));
+        assert_eq!(args.get("flag").as_bool(), Some(true));
+    }
+
+    #[test]
+    fn gemma4_parse_with_content() {
+        let text = "Hello, world!\nWhat's up?<|tool_call>call:get_time{city:<|\"|>Paris<|\"|>}<tool_call|>";
+        let (content, calls) = Template::Gemma4.parse_calls(text, &[get_time_tool()]).unwrap();
+        assert_eq!(content, "Hello, world!\nWhat's up?");
+        assert_eq!(calls[0].0, "get_time");
+    }
+
+    #[test]
+    fn gemma4_parse_strips_thinking() {
+        let tools = vec![get_time_tool()];
+        let text = "<|channel>thinking text\n<channel|>The time is<|tool_call>call:get_time{city:<|\"|>Paris<|\"|>}<tool_call|>";
+        let (content, calls) = Template::Gemma4.parse_calls(text, &tools).unwrap();
+        assert_eq!(content, "The time is");
+        assert_eq!(calls[0].0, "get_time");
+    }
+
+    #[test]
+    fn gemma4_strip_thinking_handles_partial_close() {
+        assert_eq!(strip_thinking_gemma4("<|channel>reasoning\n<channel|>answer"), "answer");
+        assert_eq!(strip_thinking_gemma4("reasoning\n<channel|>"), "reasoning");
+        assert_eq!(strip_thinking_gemma4("no markers"), "no markers");
+    }
+
+    #[test]
+    fn gemma4_roundtrip_history() {
+        let t = Template::Gemma4;
+        let tools = vec![get_time_tool()];
+        let mut assistant = Msg::new("assistant", "");
+        assistant.calls = vec![Call { name: "get_time".into(), args: serde_json::from_str(r#"{"city":"Paris"}"#).unwrap() }];
+        let tool_msg = Msg::new("tool", r#"{"time":"12:34"}"#);
+        let prompt = t.render(&[Msg::new("user", "What time in Paris?"), assistant, tool_msg, Msg::new("user", "And London?")], &tools, false, false, true);
+        assert!(prompt.contains("<|tool_call>call:get_time{city:<|\"|>Paris<|\"|>}<tool_call|>"));
+        assert!(prompt.contains("<|tool_response>response:get_time{time:<|\"|>12:34<|\"|>}<tool_response|>"));
     }
 }
