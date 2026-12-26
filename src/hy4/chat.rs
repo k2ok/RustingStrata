@@ -149,7 +149,7 @@ fn decode(m: &mut Hy4Model, tok: &Tokenizer, lim: &mut Option<crate::grammar::Co
         if eos.contains(&next) { return (out, true); }
         out.push(next);
         crate::term::decoded(1);
-        let s = tok.decode(&out[shown..]).unwrap_or_default();
+        let s = if shown == 0 { tok.decode(&out[shown..]) } else { tok.decode_pieces(&out[shown..]) }.unwrap_or_default();
         if !s.ends_with('\u{FFFD}') && !s.is_empty() {
             if !piece(&s) { break; }
             shown = out.len();

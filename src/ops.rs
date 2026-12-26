@@ -362,7 +362,7 @@ pub fn dry_breakers(tok: &crate::tokenizer::Tokenizer, model: &str) -> std::sync
     let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((m, b)) = c.as_ref() { if m == model { return b.clone(); } }
     let b: Vec<bool> = (0..tok.vocab_size() as u32)
-        .map(|i| tok.decode(&[i]).is_ok_and(|s| s.contains(['\n', ':', '"', '*']))).collect();
+        .map(|i| tok.decode_pieces(&[i]).is_ok_and(|s| s.contains(['\n', ':', '"', '*']))).collect();
     let b = std::sync::Arc::new(b);
     *c = Some((model.to_owned(), b.clone()));
     b

@@ -523,7 +523,7 @@ mod tests {
             assert!(fix.token_id(t).is_some_and(|id| id < 1000), "{t}");
         }
         let Some(full) = tekken_full("fixture_tokenizes_as_the_full_vocabulary") else { return };
-        let pieces = |tok: &Tokenizer, s: &str| tok.encode(s).unwrap().iter().map(|&t| tok.decode(&[t]).unwrap()).collect::<Vec<_>>();
+        let pieces = |tok: &Tokenizer, s: &str| tok.encode(s).unwrap().iter().map(|&t| tok.decode_pieces(&[t]).unwrap()).collect::<Vec<_>>();
         let rendered = render(&[Msg::new("system", "S"), Msg::new("user", "q"), Msg::new("assistant", "a"), Msg::new("user", "q2")], &[], "low").unwrap();
         for s in ["[THINK]Der Nutzer fragt: 2+2 😀[/THINK]\nDas ist 4.", "plain answer", "a [THINK]b", " a b c d e f", &rendered] {
             assert_eq!(pieces(&fix, s), pieces(&full, s), "{s:?}");
@@ -742,7 +742,7 @@ mod tests {
         think_or_grammar(&mut smp, &tok, false);
         let t = smp.pick(&logits).unwrap() as u32;
         assert!(t != think && t != word, "the grammar refuses a word as the start of a JSON object");
-        assert!(tok.decode(&[t]).unwrap().trim_start().starts_with('{'));
+        assert!(tok.decode_pieces(&[t]).unwrap().trim_start().starts_with('{'));
         let c = smp.limit.as_ref().unwrap();
         assert!(!c.waiting() && !c.allows(think));
         // argmax a word, penalised: the sampler takes [THINK], and the grammar waits for [/THINK]

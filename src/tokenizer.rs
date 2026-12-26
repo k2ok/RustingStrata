@@ -330,12 +330,23 @@ impl Tokenizer {
     }
 
     pub fn decode(&self, ids: &[u32]) -> anyhow::Result<String> {
+        self.decode_with(ids, true)
+    }
+
+    /// Decode a slice of tokens as a continuation of already-emitted text. For SPM/UGM this keeps
+    /// the leading U+2581 of every token as a space, which is what callers need when inspecting a
+    /// single token or a trailing piece.
+    pub fn decode_pieces(&self, ids: &[u32]) -> anyhow::Result<String> {
+        self.decode_with(ids, false)
+    }
+
+    fn decode_with(&self, ids: &[u32], lstrip: bool) -> anyhow::Result<String> {
         if !self.ugm {
             return self.inner.decode(ids, false).map_err(|e| anyhow!("{e}"));
         }
         // llama.cpp UGM detokenize: replace U+2581 with spaces and strip one leading space from the first piece.
         let mut out = String::new();
-        let mut lstrip: usize = if self.add_space_prefix { 1 } else { 0 };
+        let mut lstrip: usize = if lstrip && self.add_space_prefix { 1 } else { 0 };
         for &id in ids {
             let text = self.inner.id_to_token(id).ok_or_else(|| anyhow!("unknown token {id}"))?;
             if self.is_special(id) {
@@ -535,6 +546,20 @@ mod tests {
             assert_eq!(tok.decode(&ids).unwrap(), text, "round trip {text:?}");
         }
         assert_eq!(tok.encode_special("Hello", true).unwrap(), &[1, 2]);
+        // decode_pieces keeps leading spaces on every token; decode strips one leading space from the first token.
+        assert_eq!(tok.decode_pieces(&[1]).unwrap(), " ");
+        assert_eq!(tok.decode(&[1]).unwrap(), "");
+        assert_eq!(tok.decode_pieces(&[2, 4]).unwrap(), " Hello world");
+        assert_eq!(tok.decode(&[2, 4]).unwrap(), "Hello world");
+        // Streaming emits each complete piece: the first token strips its leading space, later tokens keep theirs.
+        let ids = tok.encode("Hello, world!").unwrap();
+        let mut emitted = String::new();
+        let mut start = 0;
+        for i in 0..ids.len() {
+            let s = if start == 0 { tok.decode(&ids[start..=i]).unwrap() } else { tok.decode_pieces(&ids[start..=i]).unwrap() };
+            if !s.ends_with('\u{fffd}') { emitted.push_str(&s); start = i + 1; }
+        }
+        assert_eq!(emitted, "Hello, world!");
         std::fs::remove_file(&p).unwrap();
     }
 }

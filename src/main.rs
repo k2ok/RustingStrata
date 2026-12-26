@@ -5625,7 +5625,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     let free = smp.limit.is_none();
     // A token's text out (once it ends on a whole character), tracking the think block for the budget; true: stop.
     macro_rules! out_text { () => {{
-        let s = tok.decode(&out[start..])?;
+        let s = if start == 0 { tok.decode(&out[start..])? } else { tok.decode_pieces(&out[start..])? };
         let mut stop = false;
         if !s.ends_with('\u{fffd}') {
             if track_think && !saw_close {
@@ -5660,8 +5660,8 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         // state before it, as the last `spec_step` may not reach back that far (`keep_reply`).
         // ponytail: a trailing run longer than 16 tokens still keeps the whole reply (the next turn misses).
         if let Runner::Gpu(g) = r && n - out.len() <= 16 && !fed.is_empty()
-            && tok.decode(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty())
-            && !tok.decode(&fed[fed.len().saturating_sub(4)..])?.ends_with(char::is_whitespace) {
+            && tok.decode_pieces(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty())
+            && !tok.decode_pieces(&fed[fed.len().saturating_sub(4)..])?.ends_with(char::is_whitespace) {
             g.mark_reply(fed.len(), row)?;
         }
         let toks = match r {
@@ -5674,11 +5674,12 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 // The first token is already in out. Every later step still needs room for next.
                 let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n - out.len() - usize::from(!first)) };
                 // The last token, whitespace: the next history trims it, so the state kept for it stays before it.
-                if cap == 0 && !g.has_dflash() && !g.has_ext_draft() && tok.decode(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty()) {
+                if cap == 0 && !g.has_dflash() && !g.has_ext_draft() && tok.decode_pieces(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty()) {
                     if !first {
                         out.push(next);
                         term::decoded(1);
-                        if emit(&tok.decode(&out[start..])?)? { stopped = true; }
+                        let s = if start == 0 { tok.decode(&out[start..])? } else { tok.decode_pieces(&out[start..])? };
+                        if emit(&s)? { stopped = true; }
                     }
                     break 'outer;
                 }
@@ -5731,7 +5732,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 }
                 for ct in close_ids {
                     out.push(ct);
-                    let s = tok.decode(&out[start..])?;
+                    let s = if start == 0 { tok.decode(&out[start..])? } else { tok.decode_pieces(&out[start..])? };
                     if !s.ends_with('\u{fffd}') {
                         if emit(&s)? { stopped = true; break 'outer; }
                         start = out.len();
@@ -5747,7 +5748,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         let _ = ng.save_dynamic();
     }
     if let Runner::Gpu(g) = r {
-        let keep = reply_keep_len(&fed, out.len(), fed_eos, |s| Ok(tok.decode(s)?.ends_with(char::is_whitespace)))?;
+        let keep = reply_keep_len(&fed, out.len(), fed_eos, |s| Ok(tok.decode_pieces(s)?.ends_with(char::is_whitespace)))?;
         g.keep_reply(&fed, row, fed.len() - keep)?;
     }
     Ok((out, stopped))
