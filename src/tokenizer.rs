@@ -5,6 +5,8 @@ use anyhow::{Context, anyhow, bail};
 use std::collections::HashMap;
 use tokenizers::decoders::byte_level::ByteLevel as ByteLevelDecoder;
 use tokenizers::models::bpe::BPE;
+use tokenizers::models::unigram::Unigram;
+use tokenizers::normalizers::{NormalizerWrapper, Prepend, Replace, Sequence as NormalizerSequence};
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
 use tokenizers::pre_tokenizers::sequence::Sequence;
 use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
@@ -54,8 +56,12 @@ pub struct Tokenizer {
     bos: Option<u32>,
     /// Control and user-defined tokens (types 3 and 4).
     special: Vec<bool>,
-    /// Gemma 4 vocabulary: U+2581 for a space, `<0xXX>` for a byte.
+    /// Gemma 4 / T5 vocabulary: U+2581 for a space, `<0xXX>` for a byte.
     spm: bool,
+    /// T5 / SentencePiece Unigram: decode by unescaping whitespace and stripping one leading space.
+    ugm: bool,
+    /// Whether the tokenizer prepends U+2581 before tokenization.
+    add_space_prefix: bool,
     bytes: std::sync::OnceLock<Vec<Vec<u8>>>,
     gbytes: std::sync::OnceLock<std::sync::Arc<Vec<Vec<u8>>>>,
 }
@@ -110,7 +116,7 @@ impl Tokenizer {
         if crate::kazet::is(g) { return g.meta.get("kazet.tokenizer_json").and_then(|v| v.as_str()).is_some(); }
         let Some(val) = g.meta.get("tokenizer.ggml.model") else { return true };
         let Some(model) = val.as_str() else { return false };
-        if model == "gemma4" { return true; }
+        if model == "gemma4" || model == "t5" { return true; }
         if model != "gpt2" { return false; }
         match g.meta.get("tokenizer.ggml.pre") {
             None => true,
@@ -130,7 +136,7 @@ impl Tokenizer {
             let mut eos = vec![8186, 8187];
             if g.get("kazet.variant")?.as_str() == Some("chat") { eos.extend([8183, 8184, 8185]); }
             return Ok(Self { inner, eos, bos: None,
-                special: (0..vocab).map(|id| id >= 8183).collect(), spm: false,
+                special: (0..vocab).map(|id| id >= 8183).collect(), spm: false, ugm: false, add_space_prefix: false,
                 bytes: Default::default(), gbytes: Default::default() });
         }
         if Gguf::is_ple_only(&g.tensors) && !g.meta.contains_key("tokenizer.ggml.model") {
@@ -138,6 +144,7 @@ impl Tokenizer {
         }
         let model = g.get("tokenizer.ggml.model")?.as_str().unwrap_or("");
         if model == "gemma4" { return Self::gemma4(g); }
+        if model == "t5" { return Self::t5(g); }
         if model != "gpt2" { bail!("unsupported tokenizer model '{model}'"); }
         let pre = g.get("tokenizer.ggml.pre")?.as_str().unwrap_or("");
         let res = pre_regexes(pre).with_context(|| format!("unsupported pre-tokenizer '{pre}'"))?;
@@ -198,7 +205,7 @@ impl Tokenizer {
                 if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
             }
         }
-        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: false, bytes: Default::default(), gbytes: Default::default() })
+        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: false, ugm: false, add_space_prefix: false, bytes: Default::default(), gbytes: Default::default() })
     }
 
     /// Gemma 4: SPM-style BPE. Spaces become U+2581, merges run over each newline-free run of raw UTF-8, unknown bytes fall back to <0xXX>.
@@ -233,7 +240,46 @@ impl Tokenizer {
         for t in ["<turn|>", "<eos>"] {
             if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
         }
-        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: true, bytes: Default::default(), gbytes: Default::default() })
+        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: true, ugm: false, add_space_prefix: false, bytes: Default::default(), gbytes: Default::default() })
+    }
+
+    /// T5 / SentencePiece Unigram (`tokenizer.ggml.model = "t5"`). Mirrors llama.cpp `LLAMA_VOCAB_TYPE_UGM`.
+    // shortcut: no precompiled_charsmap, remove_extra_whitespaces, or NFC normalizer yet; the llm-jp model needs none of these.
+    fn t5(g: &Gguf) -> anyhow::Result<Tokenizer> {
+        let tokens: Vec<String> = g.get("tokenizer.ggml.tokens")?.as_arr().context("tokens")?
+            .iter().map(|v| v.as_str().map(str::to_string).context("token")).collect::<anyhow::Result<_>>()?;
+        let scores: Vec<f64> = g.get("tokenizer.ggml.scores")?.as_arr().context("scores")?
+            .iter().map(|v| v.as_f32().map(|s| s as f64).with_context(|| "score")).collect::<anyhow::Result<_>>()?;
+        anyhow::ensure!(tokens.len() == scores.len(), "tokens/scores mismatch");
+        let vocab: Vec<(String, f64)> = tokens.iter().cloned().zip(scores).collect();
+        let unk_id = g.meta.get("tokenizer.ggml.unknown_token_id").and_then(|v| v.as_u64()).map(|v| v as usize);
+        let byte_fallback = (0..256u32).all(|b| tokens.iter().any(|t| t == &format!("<0x{b:02X}>")));
+        let unigram = Unigram::from(vocab, unk_id, byte_fallback).map_err(|e| anyhow!("{e}"))?;
+        let mut inner = tokenizers::Tokenizer::new(unigram);
+
+        // SPM-style space handling: prepend U+2581 and replace spaces with it, then run Viterbi on the whole string.
+        let add_space_prefix = g.meta.get("tokenizer.ggml.add_space_prefix").and_then(|v| v.as_u64()) == Some(1);
+        if add_space_prefix {
+            inner.with_normalizer(Some(NormalizerSequence::new(vec![
+                NormalizerWrapper::Prepend(Prepend::new("\u{2581}".to_string())),
+                NormalizerWrapper::Replace(Replace::new(" ", "\u{2581}").map_err(|e| anyhow!("{e}"))?),
+            ])));
+        }
+
+        let types = g.get("tokenizer.ggml.token_type")?.as_arr().context("token_type")?;
+        let special: Vec<AddedToken> = types.iter().enumerate()
+            .filter(|(_, t)| matches!(t.as_u64(), Some(3 | 4)))
+            .map(|(i, _)| AddedToken::from(tokens[i].clone(), true))
+            .collect();
+        inner.add_special_tokens(&special);
+        let special = types.iter().map(|t| matches!(t.as_u64(), Some(3 | 4))).collect();
+
+        let mut eos: Vec<u32> = g.meta.get("tokenizer.ggml.eos_token_id").and_then(|v| v.as_u64()).map(|v| v as u32).into_iter().collect();
+        if let Some(a) = g.meta.get("tokenizer.ggml.eog_token_ids").and_then(|v| v.as_arr()) {
+            for v in a { if let Some(id) = v.as_u64().map(|x| x as u32) && !eos.contains(&id) { eos.push(id); } }
+        }
+        if let Some(id) = inner.token_to_id("<|endoftext|>") && !eos.contains(&id) { eos.push(id); }
+        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: true, ugm: true, add_space_prefix, bytes: Default::default(), gbytes: Default::default() })
     }
 
     pub fn token_id(&self, t: &str) -> Option<u32> { self.inner.token_to_id(t) }
@@ -284,7 +330,33 @@ impl Tokenizer {
     }
 
     pub fn decode(&self, ids: &[u32]) -> anyhow::Result<String> {
-        self.inner.decode(ids, false).map_err(|e| anyhow!("{e}"))
+        if !self.ugm {
+            return self.inner.decode(ids, false).map_err(|e| anyhow!("{e}"));
+        }
+        // llama.cpp UGM detokenize: replace U+2581 with spaces and strip one leading space from the first piece.
+        let mut out = String::new();
+        let mut lstrip: usize = if self.add_space_prefix { 1 } else { 0 };
+        for &id in ids {
+            let text = self.inner.id_to_token(id).ok_or_else(|| anyhow!("unknown token {id}"))?;
+            if self.is_special(id) {
+                out.push_str(&text);
+                lstrip = 0;
+                continue;
+            }
+            if self.spm {
+                if let Some(h) = text.strip_prefix("<0x").and_then(|h| h.strip_suffix('>')) && let Ok(b) = u8::from_str_radix(h, 16) {
+                    out.push(b as char);
+                    lstrip = 0;
+                    continue;
+                }
+            }
+            let mut result = text.replace('\u{2581}', " ");
+            let n = lstrip.min(result.chars().take_while(|&c| c == ' ').count());
+            result = result.chars().skip(n).collect();
+            out.push_str(&result);
+            lstrip = 0;
+        }
+        Ok(out)
     }
 
     pub fn eos_ids(&self) -> Vec<u32> { self.eos.clone() }
@@ -409,5 +481,60 @@ mod tests {
             assert_eq!(tok.encode_special(&prompt, true).unwrap(), want, "long prompt");
         }
         assert_eq!(tok.eos_ids().first(), Some(&2));
+    }
+
+    /// A minimal `tokenizer.ggml.model = "t5"` GGUF: SPM-style Unigram with a tiny vocabulary.
+    #[test]
+    fn t5_round_trips_spaces_and_specials() {
+        fn write_u64(b: &mut Vec<u8>, v: u64) { b.extend(v.to_le_bytes()); }
+        fn write_u32(b: &mut Vec<u8>, v: u32) { b.extend(v.to_le_bytes()); }
+        fn write_str(b: &mut Vec<u8>, s: &str) { write_u64(b, s.len() as u64); b.extend(s.as_bytes()); }
+        fn kv_str(b: &mut Vec<u8>, k: &str, v: &str) { write_str(b, k); write_u32(b, 8); write_str(b, v); }
+        fn kv_bool(b: &mut Vec<u8>, k: &str, v: bool) { write_str(b, k); write_u32(b, 7); b.push(u8::from(v)); }
+        fn kv_u32(b: &mut Vec<u8>, k: &str, v: u32) { write_str(b, k); write_u32(b, 4); write_u32(b, v); }
+        fn kv_arr_str(b: &mut Vec<u8>, k: &str, v: &[&str]) {
+            write_str(b, k); write_u32(b, 9); write_u32(b, 8); write_u64(b, v.len() as u64);
+            for s in v { write_str(b, s); }
+        }
+        fn kv_arr_f32(b: &mut Vec<u8>, k: &str, v: &[f32]) {
+            write_str(b, k); write_u32(b, 9); write_u32(b, 6); write_u64(b, v.len() as u64);
+            for f in v { b.extend(f.to_le_bytes()); }
+        }
+        fn kv_arr_i32(b: &mut Vec<u8>, k: &str, v: &[i32]) {
+            write_str(b, k); write_u32(b, 9); write_u32(b, 5); write_u64(b, v.len() as u64);
+            for i in v { b.extend(i.to_le_bytes()); }
+        }
+
+        let mut kvs = Vec::new();
+        kv_str(&mut kvs, "general.architecture", "qwen3moe");
+        kv_str(&mut kvs, "tokenizer.ggml.model", "t5");
+        kv_arr_str(&mut kvs, "tokenizer.ggml.tokens", &["<|unk|>", "▁", "▁Hello", ",", "▁world", "!"]);
+        kv_arr_f32(&mut kvs, "tokenizer.ggml.scores", &[-1000.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        kv_arr_i32(&mut kvs, "tokenizer.ggml.token_type", &[3, 1, 1, 1, 1, 1]);
+        kv_bool(&mut kvs, "tokenizer.ggml.add_space_prefix", true);
+        kv_bool(&mut kvs, "tokenizer.ggml.add_bos_token", true);
+        kv_u32(&mut kvs, "tokenizer.ggml.unknown_token_id", 0);
+        kv_u32(&mut kvs, "tokenizer.ggml.bos_token_id", 1);
+        kv_u32(&mut kvs, "tokenizer.ggml.eos_token_id", 2);
+
+        let mut out = Vec::new();
+        out.extend(b"GGUF");
+        write_u32(&mut out, 3); // version
+        write_u64(&mut out, 0); // n_tensors
+        write_u64(&mut out, 10); // n_kv
+        out.extend(&kvs);
+        while out.len() % 32 != 0 { out.push(0); }
+
+        let p = std::env::temp_dir().join(format!("strata-t5-test-{}.gguf", std::process::id()));
+        std::fs::write(&p, &out).unwrap();
+        let g = crate::gguf::Gguf::head(&p).unwrap();
+        let tok = super::Tokenizer::from_gguf(&g).unwrap();
+        assert!(tok.token_id("<|unk|>").is_some());
+        for text in ["Hello, world!", " Hello", "  Hello", "<|unk|>"] {
+            let ids = tok.encode(text).unwrap();
+            assert_eq!(tok.decode(&ids).unwrap(), text, "round trip {text:?}");
+        }
+        assert_eq!(tok.encode_special("Hello", true).unwrap(), &[1, 2]);
+        std::fs::remove_file(&p).unwrap();
     }
 }
